@@ -1,0 +1,513 @@
+import AppKit
+import KazeCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+public struct MenuBarPopoverView: View {
+    @ObservedObject var server: KazeServer
+    @State private var showingPairing = false
+    @State private var isDropTargeted = false
+
+    public init(server: KazeServer) {
+        self.server = server
+    }
+
+    public var body: some View {
+        ZStack {
+            SuzuriGridBackground()
+
+            VStack(alignment: .leading, spacing: 12) {
+                headerRow
+
+                if let banner = server.statusBanner {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(server.statusIsError ? SuzuriColors.persimmon : SuzuriColors.celadon)
+                            .frame(width: 6, height: 6)
+                        Text(banner)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.ivory)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(SuzuriColors.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(server.statusIsError ? SuzuriColors.persimmon.opacity(0.6) : SuzuriColors.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if showingPairing {
+                    pairingView
+                } else {
+                    mainControlView
+                }
+
+                footerRow
+            }
+            .padding(14)
+        }
+        .frame(width: 344)
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Header
+
+    private var headerRow: some View {
+        HStack(alignment: .center) {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(SuzuriColors.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(server.pulsePersimmon ? SuzuriColors.persimmon : SuzuriColors.hairline, lineWidth: 1)
+                        )
+                    KakiMotif(size: 17)
+                }
+                .frame(width: 30, height: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("KAZE")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .tracking(2.2)
+                            .foregroundStyle(SuzuriColors.ivory)
+                        if server.showJapaneseLabels {
+                            Text("風")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SuzuriColors.faint)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(server.isConnected ? SuzuriColors.celadon : SuzuriColors.faint)
+                            .frame(width: 6, height: 6)
+                        if let peer = server.connectedPeerName {
+                            let msText = server.latencyMs.map { " · \($0)ms" } ?? ""
+                            Text("\(peer) · P-256\(msText)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.celadon)
+                        } else {
+                            Text("Waiting on \(server.localIPAddress):\(server.listenPort)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.mist)
+                        }
+                    }
+                }
+            }
+
+            Spacer()
+
+            Text("⌘⇧K")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(SuzuriColors.mist)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(SuzuriColors.surface)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(SuzuriColors.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .padding(.bottom, 8)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(SuzuriColors.hairline).frame(height: 1)
+        }
+    }
+
+    // MARK: - Main Controls
+
+    private var mainControlView: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            // Primary Persimmon Manual Push CTA
+            Button(action: { server.pushClipboardToAndroid() }) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(server.showJapaneseLabels ? "送る · MANUAL PUSH" : "MANUAL PUSH")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .opacity(0.8)
+                        Spacer()
+                        Text("⌘⇧K")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .opacity(0.8)
+                    }
+                    Text("Push Mac Clipboard to Phone")
+                        .font(.system(size: 13, weight: .bold))
+                    Text(currentClipboardPreview)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .opacity(0.8)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(server.isConnected ? SuzuriColors.base : SuzuriColors.mist)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(server.isConnected ? SuzuriColors.persimmon : SuzuriColors.surfaceAlt)
+                .clipShape(RoundedRectangle(cornerRadius: 11))
+            }
+            .buttonStyle(.plain)
+            .disabled(!server.isConnected)
+
+            // Drag & Drop File Zone
+            Button(action: pickAndSendFile) {
+                VStack(spacing: 4) {
+                    Text(server.showJapaneseLabels ? "ファイルをドロップ · Drop or Pick File" : "Drop or Pick File to Send")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SuzuriColors.ivory)
+                    Text("Concealed passwords auto-skipped · LAN only")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.faint)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(isDropTargeted ? SuzuriColors.persimmonSoft : SuzuriColors.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11)
+                        .strokeBorder(
+                            isDropTargeted ? SuzuriColors.persimmon : SuzuriColors.hairline,
+                            style: StrokeStyle(lineWidth: 1.2, dash: [4, 4])
+                        )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 11))
+            }
+            .buttonStyle(.plain)
+            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleFileDrop(providers: providers)
+            }
+
+            if let progress = server.transferProgress {
+                VStack(alignment: .leading, spacing: 4) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(SuzuriColors.surfaceAlt)
+                            Capsule()
+                                .fill(SuzuriColors.persimmon)
+                                .frame(width: max(8, geo.size.width * progress))
+                        }
+                    }
+                    .frame(height: 5)
+                    HStack {
+                        Text("Streaming encrypted breeze...")
+                        Spacer()
+                        Text("\(Int(progress * 100))%")
+                    }
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(SuzuriColors.mist)
+                }
+            }
+
+            // Session Breezes
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text(server.showJapaneseLabels ? "履歴 · SESSION BREEZES" : "SESSION BREEZES")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(SuzuriColors.faint)
+                    Spacer()
+                    if !server.sessionHistory.isEmpty {
+                        Button("CLEAR") {
+                            server.clearSessionHistory()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.mist)
+                    }
+                }
+
+                if server.sessionHistory.isEmpty {
+                    Text("No breezes yet this session. Ephemeral RAM only.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SuzuriColors.faint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(11)
+                        .background(SuzuriColors.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(server.sessionHistory.prefix(4)) { item in
+                            breezeRow(item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func breezeRow(_ item: SessionBreezeItem) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(item.direction == .fromAndroid ? "↓ PHONE · \(item.badge)" : "↑ SENT · \(item.badge)")
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(item.direction == .fromAndroid ? SuzuriColors.persimmon : SuzuriColors.mist)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(item.direction == .fromAndroid ? SuzuriColors.persimmonSoft : SuzuriColors.surfaceAlt)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                switch item.kind {
+                case .clipboard(let text):
+                    Text(text)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.ivory)
+                        .lineLimit(1)
+                case .file(let name, _, let bytes, let quarantined):
+                    Text(name)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.ivory)
+                        .lineLimit(1)
+                    Text(quarantined != nil ? "Quarantined · Confirm to save" : "\(formatBytes(bytes)) · ~/Downloads/Kaze")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(quarantined != nil ? SuzuriColors.persimmon : SuzuriColors.mist)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            switch item.kind {
+            case .clipboard(let text):
+                Button("Copy") {
+                    ClipboardGuard.writeString(text)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(SuzuriColors.persimmon)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(SuzuriColors.persimmonSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            case .file(_, let savedURL, _, let quarantined):
+                if quarantined != nil {
+                    HStack(spacing: 4) {
+                        Button("Save") { server.approveQuarantinedFile(itemId: item.id) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.base)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(SuzuriColors.celadon)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        Button("✕") { server.discardQuarantinedFile(itemId: item.id) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.mist)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 4)
+                            .background(SuzuriColors.surfaceAlt)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                } else if let savedURL {
+                    Button("Reveal") {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(SuzuriColors.persimmon)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(SuzuriColors.persimmonSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+        .padding(9)
+        .background(SuzuriColors.surface)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - Pairing View
+
+    private var pairingView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(server.showJapaneseLabels ? "ペアリング · Pair Android Phone" : "Pair Android Phone")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(SuzuriColors.ivory)
+                Spacer()
+                Button("Back") {
+                    server.cancelPairingSession()
+                    showingPairing = false
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(SuzuriColors.mist)
+            }
+
+            if let uri = server.activePairingURI, let pin = server.activePairingPin {
+                VStack(spacing: 10) {
+                    QRCodeView(content: uri)
+                        .frame(width: 170, height: 170)
+                        .padding(10)
+                        .background(SuzuriColors.ivory)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("6-DIGIT FALLBACK")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.faint)
+                            Text(formatPin(pin))
+                                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.persimmon)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("EXPIRES IN")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.faint)
+                            Text("\(server.pairingSecondsRemaining)s")
+                                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.ivory)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MAC P-256 FINGERPRINT · \(server.localIPAddress):\(server.listenPort)")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.faint)
+                        Text(server.identity.shortFingerprint)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.celadon)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .background(SuzuriColors.surface)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(SuzuriColors.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                Button("Generate 60s Pairing QR & PIN") {
+                    server.startPairingSession()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(SuzuriColors.base)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(SuzuriColors.persimmon)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            if !server.trustedPeers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("PAIRED DEVICES")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.faint)
+                    ForEach(server.trustedPeers) { peer in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(peer.deviceName)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(SuzuriColors.ivory)
+                                Text(peer.shortFingerprint)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(SuzuriColors.mist)
+                            }
+                            Spacer()
+                            Button("Forget") {
+                                server.forgetPeer(peer)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.persimmon)
+                        }
+                        .padding(8)
+                        .background(SuzuriColors.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Footer
+
+    private var footerRow: some View {
+        HStack {
+            Button(showingPairing ? "Close Pairing" : "Pair Phone (QR)") {
+                if showingPairing {
+                    server.cancelPairingSession()
+                    showingPairing = false
+                } else {
+                    server.startPairingSession()
+                    showingPairing = true
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(SuzuriColors.mist)
+
+            Spacer()
+
+            Button(server.showJapaneseLabels ? "JP: ON" : "JP: OFF") {
+                server.showJapaneseLabels.toggle()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(SuzuriColors.faint)
+
+            Text("·").foregroundStyle(SuzuriColors.hairline)
+
+            Button("Quit") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(SuzuriColors.faint)
+        }
+        .padding(.top, 8)
+        .overlay(alignment: .top) {
+            Rectangle().fill(SuzuriColors.hairline).frame(height: 1)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var currentClipboardPreview: String {
+        switch ClipboardGuard.readSafeString() {
+        case .concealedBlocked: return "Concealed password — protected"
+        case .empty: return "Clipboard empty"
+        case .text(let s): return s.replacingOccurrences(of: "\n", with: " ")
+        }
+    }
+
+    private func pickAndSendFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            server.sendFileToAndroid(url: url)
+        }
+    }
+
+    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            guard let data = item as? Data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+            Task { @MainActor in
+                server.sendFileToAndroid(url: url)
+            }
+        }
+        return true
+    }
+
+    private func formatPin(_ pin: String) -> String {
+        guard pin.count == 6 else { return pin }
+        return "\(pin.prefix(3)) \(pin.suffix(3))"
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
+    }
+}
