@@ -79,6 +79,7 @@ public final class KazeServer: ObservableObject {
     @Published public var trustedPeers: [TrustedPeer] = []
     @Published public var showJapaneseLabels: Bool = true
     @Published public var pulsePersimmon: Bool = false
+    @Published public var clipboardPreview: ClipboardReadResult = .empty
 
     // Pairing UI State
     @Published public var activePairingURI: String? = nil
@@ -109,7 +110,8 @@ public final class KazeServer: ObservableObject {
 
         self.hotkeyManager = GlobalHotkeyManager { [weak self] in
             Task { @MainActor in
-                self?.pushClipboardToAndroid()
+                guard let self else { return }
+                ClipboardPreviewHUDController.shared.show(server: self)
             }
         }
         startServer()
@@ -246,30 +248,32 @@ public final class KazeServer: ObservableObject {
 
     // MARK: - Outbound Manual Push
 
-    public func pushClipboardToAndroid() {
+    public func refreshClipboardPreview() {
+        clipboardPreview = ClipboardGuard.readSafeString()
+    }
+
+    public func pushTextToAndroid(_ rawText: String) {
         guard isConnected else {
             showStatus("No Android phone connected on LAN", isError: true)
             return
         }
-        switch ClipboardGuard.readSafeString() {
-        case .concealedBlocked:
-            showStatus("Blocked: Password / concealed clipboard item", isError: true)
-        case .empty:
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
             showStatus("Mac clipboard has no text to push", isError: true)
-        case .text(let text):
-            let env = KazeEnvelope(type: "clipboard", text: text)
-            sendEnvelope(env)
-            let badge = text.hasPrefix("http://") || text.hasPrefix("https://") ? "URL" : "CLIP"
-            prependHistory(SessionBreezeItem(
-                id: env.id,
-                direction: .toAndroid,
-                kind: .clipboard(text: text),
-                timestamp: Date(),
-                badge: badge
-            ))
-            triggerPersimmonPulse()
-            showStatus("Pushed clipboard to \(connectedPeerName ?? "Android")", isError: false)
+            return
         }
+        let env = KazeEnvelope(type: "clipboard", text: text)
+        sendEnvelope(env)
+        let badge = text.hasPrefix("http://") || text.hasPrefix("https://") ? "URL" : "CLIP"
+        prependHistory(SessionBreezeItem(
+            id: env.id,
+            direction: .toAndroid,
+            kind: .clipboard(text: text),
+            timestamp: Date(),
+            badge: badge
+        ))
+        triggerPersimmonPulse()
+        showStatus("Pushed clipboard to \(connectedPeerName ?? "Android")", isError: false)
     }
 
     public func sendFileToAndroid(url: URL) {
