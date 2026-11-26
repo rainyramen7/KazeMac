@@ -134,7 +134,9 @@ public struct MenuBarPopoverView: View {
                     Text(server.showJapaneseLabels ? "ファイルをドロップ · Drop or Pick File" : "Drop or Pick File to Send")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(SuzuriColors.ivory)
-                    Text("Concealed passwords auto-skipped · LAN only")
+                    Text(server.isConnected
+                         ? "Concealed passwords auto-skipped · LAN only"
+                         : "Phone offline? Files & clips queue automatically")
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(SuzuriColors.faint)
                 }
@@ -153,6 +155,10 @@ public struct MenuBarPopoverView: View {
             .buttonStyle(.plain)
             .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleFileDrop(providers: providers)
+            }
+
+            if !server.outboundQueue.isEmpty {
+                queuedItemsSection
             }
 
             if let progress = server.transferProgress {
@@ -525,26 +531,26 @@ public struct MenuBarPopoverView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 if !trimmed.isEmpty {
+                    let targetName = server.connectedPeerName ?? server.trustedPeers.first?.deviceName ?? "Phone"
                     Button(action: { server.pushTextToAndroid(trimmed) }) {
                         HStack {
                             Text(server.isConnected
-                                 ? (server.showJapaneseLabels ? "送る · Push Above to \(server.connectedPeerName ?? "Phone")" : "Push Above to \(server.connectedPeerName ?? "Phone")")
-                                 : "Waiting for Phone on Wi-Fi")
+                                 ? (server.showJapaneseLabels ? "送る · Push Above to \(targetName)" : "Push Above to \(targetName)")
+                                 : (server.showJapaneseLabels ? "待機 · Queue for \(targetName)" : "Queue for \(targetName)"))
                                 .font(.system(size: 12, weight: .bold))
                                 .lineLimit(1)
                             Spacer()
-                            Image(systemName: "arrow.right")
+                            Image(systemName: server.isConnected ? "arrow.right" : "tray.and.arrow.down")
                                 .font(.system(size: 11, weight: .bold))
                         }
-                        .foregroundStyle(server.isConnected ? SuzuriColors.base : SuzuriColors.faint)
+                        .foregroundStyle(SuzuriColors.base)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .frame(maxWidth: .infinity)
-                        .background(server.isConnected ? SuzuriColors.persimmon : SuzuriColors.surfaceAlt)
+                        .background(SuzuriColors.persimmon)
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                     }
                     .buttonStyle(.plain)
-                    .disabled(!server.isConnected)
                 }
             }
         }
@@ -552,6 +558,80 @@ public struct MenuBarPopoverView: View {
         .background(SuzuriColors.surface)
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(SuzuriColors.hairline, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 11))
+    }
+
+    // MARK: - Queued Outbound Section
+
+    private var queuedItemsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(server.showJapaneseLabels
+                     ? "待機中 · QUEUED (\(server.outboundQueue.count))"
+                     : "QUEUED FOR PHONE (\(server.outboundQueue.count))")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(SuzuriColors.persimmon)
+                Spacer()
+                Button("CLEAR") {
+                    server.clearOutboundQueue()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(SuzuriColors.mist)
+            }
+
+            VStack(spacing: 5) {
+                ForEach(server.outboundQueue.prefix(4)) { item in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("QUEUED · \(item.badge)")
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.persimmon)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(SuzuriColors.persimmonSoft)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                            switch item.payload {
+                            case .clipboard(let text):
+                                Text(text)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(SuzuriColors.ivory)
+                                    .lineLimit(1)
+                            case .file(_, let name, let bytes):
+                                Text("\(name) (\(formatBytes(bytes)))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(SuzuriColors.ivory)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button("✕") {
+                            server.removeQueuedItem(id: item.id)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.mist)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(SuzuriColors.surfaceAlt)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .padding(8)
+                    .background(SuzuriColors.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(SuzuriColors.persimmon.opacity(0.35), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+
+                if server.outboundQueue.count > 4 {
+                    Text("+ \(server.outboundQueue.count - 4) more queued · delivers automatically when Kaze opens on Android")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.faint)
+                }
+            }
+        }
     }
 
     // MARK: - Helpers

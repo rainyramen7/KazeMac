@@ -131,28 +131,27 @@ private struct ClipboardPreviewHUDView: View {
 
                 HStack(spacing: 8) {
                     if !server.clipboardIsConcealed && !trimmed.isEmpty {
-                        let canPush = server.isConnected
+                        let targetName = server.connectedPeerName ?? server.trustedPeers.first?.deviceName ?? "Phone"
                         Button(action: {
                             server.pushTextToAndroid(trimmed)
                             onDismiss()
                         }) {
                             HStack {
-                                Text(canPush ? "Push to \(server.connectedPeerName ?? "Phone")" : "Phone Not Connected")
+                                Text(server.isConnected ? "Push to \(targetName)" : "Queue for \(targetName)")
                                     .font(.system(size: 12, weight: .bold))
                                 Spacer()
                                 Text("⌘↵")
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .opacity(0.8)
                             }
-                            .foregroundStyle(canPush ? SuzuriColors.base : SuzuriColors.faint)
+                            .foregroundStyle(SuzuriColors.base)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .frame(maxWidth: .infinity)
-                            .background(canPush ? SuzuriColors.persimmon : SuzuriColors.surfaceAlt)
+                            .background(SuzuriColors.persimmon)
                             .clipShape(RoundedRectangle(cornerRadius: 9))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!canPush)
                         .keyboardShortcut(.return, modifiers: [.command])
                     }
 

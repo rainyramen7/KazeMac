@@ -24,6 +24,25 @@ public struct SessionBreezeItem: Identifiable, Sendable {
     public let badge: String
 }
 
+public struct QueuedOutboundItem: Identifiable, Sendable {
+    public enum Payload: Sendable {
+        case clipboard(text: String)
+        case file(url: URL, fileName: String, sizeBytes: Int64)
+    }
+
+    public let id: String
+    public let payload: Payload
+    public let badge: String
+    public let queuedAt: Date
+
+    public init(id: String = UUID().uuidString, payload: Payload, badge: String, queuedAt: Date = Date()) {
+        self.id = id
+        self.payload = payload
+        self.badge = badge
+        self.queuedAt = queuedAt
+    }
+}
+
 private final class IncomingFileTransfer {
     let id: String
     let originalName: String
@@ -76,6 +95,7 @@ public final class KazeServer: ObservableObject {
     @Published public var statusIsError: Bool = false
     @Published public var transferProgress: Double? = nil
     @Published public var sessionHistory: [SessionBreezeItem] = []
+    @Published public var outboundQueue: [QueuedOutboundItem] = []
     @Published public var trustedPeers: [TrustedPeer] = []
     @Published public var showJapaneseLabels: Bool = true
     @Published public var pulsePersimmon: Bool = false
@@ -88,6 +108,7 @@ public final class KazeServer: ObservableObject {
     @Published public var pairingSecondsRemaining: Int = 0
 
     private var lastPasteboardChangeCount: Int = -1
+    private var isDrainingQueue: Bool = false
 
     public let identity: KazeIdentity
     public let deviceName: String
@@ -271,18 +292,61 @@ public final class KazeServer: ObservableObject {
     }
 
     public func pushTextToAndroid(_ rawText: String) {
-        guard isConnected else {
-            showStatus("No Android phone connected on LAN", isError: true)
-            return
-        }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             showStatus("Mac clipboard has no text to push", isError: true)
             return
         }
+        let badge = text.hasPrefix("http://") || text.hasPrefix("https://") ? "URL" : "CLIP"
+        if !isConnected {
+            enqueueOutbound(QueuedOutboundItem(payload: .clipboard(text: text), badge: badge))
+            triggerPersimmonPulse()
+            showStatus("Queued for Phone (\(outboundQueue.count) pending)", isError: false)
+            return
+        }
+        sendClipboardNow(text: text, badge: badge)
+    }
+
+    public func sendFileToAndroid(url: URL) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let safeName = FileSafety.sanitizeFileName(url.lastPathComponent)
+        let ext = url.pathExtension.uppercased()
+        let badge = ext.isEmpty ? "FILE" : String(ext.prefix(4))
+
+        if !isConnected {
+            enqueueOutbound(QueuedOutboundItem(
+                payload: .file(url: url, fileName: safeName, sizeBytes: fileSize),
+                badge: badge
+            ))
+            triggerPersimmonPulse()
+            showStatus("Queued \(safeName) (\(outboundQueue.count) pending)", isError: false)
+            return
+        }
+
+        Task {
+            _ = await sendFileNow(url: url)
+        }
+    }
+
+    public func removeQueuedItem(id: String) {
+        outboundQueue.removeAll { $0.id == id }
+    }
+
+    public func clearOutboundQueue() {
+        outboundQueue.removeAll()
+    }
+
+    private func enqueueOutbound(_ item: QueuedOutboundItem) {
+        outboundQueue.append(item)
+        if outboundQueue.count > 25 {
+            outboundQueue.removeFirst(outboundQueue.count - 25)
+        }
+    }
+
+    private func sendClipboardNow(text: String, badge: String) {
         let env = KazeEnvelope(type: "clipboard", text: text)
         sendEnvelope(env)
-        let badge = text.hasPrefix("http://") || text.hasPrefix("https://") ? "URL" : "CLIP"
         prependHistory(SessionBreezeItem(
             id: env.id,
             direction: .toAndroid,
@@ -294,17 +358,14 @@ public final class KazeServer: ObservableObject {
         showStatus("Pushed clipboard to \(connectedPeerName ?? "Android")", isError: false)
     }
 
-    public func sendFileToAndroid(url: URL) {
-        guard isConnected else {
-            showStatus("Connect your Android phone first", isError: true)
-            return
-        }
+    private func sendFileNow(url: URL) async -> Bool {
+        guard isConnected else { return false }
         let scoped = url.startAccessingSecurityScopedResource()
-        Task.detached(priority: .userInitiated) { [weak self] in
+        return await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            guard let self else { return }
+            guard let self else { return false }
             do {
                 let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
                 let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -365,11 +426,51 @@ public final class KazeServer: ObservableObject {
                     self.triggerPersimmonPulse()
                     self.showStatus("Sent \(safeName)", isError: false)
                 }
+                return true
             } catch {
                 await MainActor.run {
                     self.transferProgress = nil
                     self.showStatus("File send failed: \(error.localizedDescription)", isError: true)
                 }
+                return false
+            }
+        }.value
+    }
+
+    private func drainOutboundQueueIfNeeded() {
+        guard !isDrainingQueue, isConnected, !outboundQueue.isEmpty else { return }
+        isDrainingQueue = true
+        let initialCount = outboundQueue.count
+
+        Task { @MainActor [weak self] in
+            defer { self?.isDrainingQueue = false }
+            // Brief settle pause after handshake so Android's receive loop is ready
+            try? await Task.sleep(for: .milliseconds(160))
+
+            var sentCount = 0
+            while let self, self.isConnected, !self.outboundQueue.isEmpty {
+                let next = self.outboundQueue.removeFirst()
+                switch next.payload {
+                case .clipboard(let text):
+                    self.sendClipboardNow(text: text, badge: next.badge)
+                    sentCount += 1
+                    try? await Task.sleep(for: .milliseconds(100))
+
+                case .file(let url, _, _):
+                    let ok = await self.sendFileNow(url: url)
+                    if ok {
+                        sentCount += 1
+                    } else if !self.isConnected {
+                        // Connection dropped mid-transfer: keep item at front of queue for next reconnect
+                        self.outboundQueue.insert(next, at: 0)
+                        break
+                    }
+                }
+            }
+
+            if let self, sentCount > 0 {
+                let label = sentCount == 1 ? "1 queued breeze" : "\(sentCount)/\(initialCount) queued breezes"
+                self.showStatus("Delivered \(label) to \(self.connectedPeerName ?? "Phone")", isError: false)
             }
         }
     }
@@ -505,6 +606,7 @@ public final class KazeServer: ObservableObject {
         triggerPersimmonPulse()
         startKeepalivePing()
         receiveNextEncryptedFrame(on: connection, cipher: result.cipher)
+        drainOutboundQueueIfNeeded()
     }
 
     private func disconnectActivePeer() {
