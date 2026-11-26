@@ -53,7 +53,7 @@ public struct MenuBarPopoverView: View {
         .frame(width: 344)
         .preferredColorScheme(.dark)
         .onAppear {
-            server.refreshClipboardPreview()
+            server.refreshClipboardPreview(force: false)
         }
     }
 
@@ -250,7 +250,7 @@ public struct MenuBarPopoverView: View {
             case .clipboard(let text):
                 Button("Copy") {
                     ClipboardGuard.writeString(text)
-                    server.refreshClipboardPreview()
+                    server.refreshClipboardPreview(force: true)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -450,17 +450,19 @@ public struct MenuBarPopoverView: View {
     // MARK: - Clipboard Preview Card
 
     private var clipboardPreviewCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let trimmed = server.clipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isUrl = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+
+        return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 HStack(spacing: 6) {
-                    Text(server.showJapaneseLabels ? "クリップボード · CLIPBOARD PREVIEW" : "CLIPBOARD PREVIEW")
+                    Text(server.showJapaneseLabels ? "クリップボード · CLIPBOARD" : "CLIPBOARD PREVIEW")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .tracking(0.6)
                         .foregroundStyle(SuzuriColors.mist)
 
-                    if case .text(let s) = server.clipboardPreview {
-                        let isUrl = s.hasPrefix("http://") || s.hasPrefix("https://")
-                        Text(isUrl ? "URL" : "\(s.count)c")
+                    if !server.clipboardIsConcealed && !trimmed.isEmpty {
+                        Text(isUrl ? "URL" : "\(trimmed.count)c")
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(SuzuriColors.persimmon)
                             .padding(.horizontal, 5)
@@ -472,27 +474,22 @@ public struct MenuBarPopoverView: View {
 
                 Spacer()
 
-                Button(action: { server.refreshClipboardPreview() }) {
+                if !server.clipboardIsConcealed {
+                    Text("CLICK TO EDIT")
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.faint)
+                }
+
+                Button(action: { server.refreshClipboardPreview(force: true) }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(SuzuriColors.mist)
                 }
                 .buttonStyle(.plain)
-                .help("Refresh clipboard preview")
+                .help("Reload from Mac clipboard")
             }
 
-            switch server.clipboardPreview {
-            case .empty:
-                Text("Mac clipboard is empty. Copy text or a link to preview it here before pushing.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(SuzuriColors.faint)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(SuzuriColors.base)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            case .concealedBlocked:
+            if server.clipboardIsConcealed {
                 HStack(spacing: 7) {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 11))
@@ -506,38 +503,49 @@ public struct MenuBarPopoverView: View {
                 .background(SuzuriColors.base)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.persimmon.opacity(0.45), lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            case .text(let text):
-                Text(text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(SuzuriColors.ivory)
-                    .lineLimit(4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(SuzuriColors.base)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                Button(action: { server.pushTextToAndroid(text) }) {
-                    HStack {
-                        Text(server.isConnected
-                             ? (server.showJapaneseLabels ? "送る · Push Above to \(server.connectedPeerName ?? "Phone")" : "Push Above to \(server.connectedPeerName ?? "Phone")")
-                             : "Waiting for Phone on Wi-Fi")
-                            .font(.system(size: 12, weight: .bold))
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 11, weight: .bold))
+            } else {
+                ZStack(alignment: .topLeading) {
+                    if server.clipboardDraft.isEmpty {
+                        Text("Mac clipboard is empty — copy text or click here to type a note...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SuzuriColors.faint)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .allowsHitTesting(false)
                     }
-                    .foregroundStyle(server.isConnected ? SuzuriColors.base : SuzuriColors.faint)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .frame(maxWidth: .infinity)
-                    .background(server.isConnected ? SuzuriColors.persimmon : SuzuriColors.surfaceAlt)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    TextEditor(text: $server.clipboardDraft)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.ivory)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(height: 74)
                 }
-                .buttonStyle(.plain)
-                .disabled(!server.isConnected)
+                .background(SuzuriColors.base)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                if !trimmed.isEmpty {
+                    Button(action: { server.pushTextToAndroid(trimmed) }) {
+                        HStack {
+                            Text(server.isConnected
+                                 ? (server.showJapaneseLabels ? "送る · Push Above to \(server.connectedPeerName ?? "Phone")" : "Push Above to \(server.connectedPeerName ?? "Phone")")
+                                 : "Waiting for Phone on Wi-Fi")
+                                .font(.system(size: 12, weight: .bold))
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(server.isConnected ? SuzuriColors.base : SuzuriColors.faint)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .background(server.isConnected ? SuzuriColors.persimmon : SuzuriColors.surfaceAlt)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!server.isConnected)
+                }
             }
         }
         .padding(11)

@@ -79,12 +79,15 @@ public final class KazeServer: ObservableObject {
     @Published public var trustedPeers: [TrustedPeer] = []
     @Published public var showJapaneseLabels: Bool = true
     @Published public var pulsePersimmon: Bool = false
-    @Published public var clipboardPreview: ClipboardReadResult = .empty
+    @Published public var clipboardDraft: String = ""
+    @Published public var clipboardIsConcealed: Bool = false
 
     // Pairing UI State
     @Published public var activePairingURI: String? = nil
     @Published public var activePairingPin: String? = nil
     @Published public var pairingSecondsRemaining: Int = 0
+
+    private var lastPasteboardChangeCount: Int = -1
 
     public let identity: KazeIdentity
     public let deviceName: String
@@ -248,8 +251,23 @@ public final class KazeServer: ObservableObject {
 
     // MARK: - Outbound Manual Push
 
-    public func refreshClipboardPreview() {
-        clipboardPreview = ClipboardGuard.readSafeString()
+    public func refreshClipboardPreview(force: Bool = false) {
+        let changeCount = NSPasteboard.general.changeCount
+        if !force && changeCount == lastPasteboardChangeCount {
+            return
+        }
+        lastPasteboardChangeCount = changeCount
+        switch ClipboardGuard.readSafeString() {
+        case .concealedBlocked:
+            clipboardIsConcealed = true
+            clipboardDraft = ""
+        case .empty:
+            clipboardIsConcealed = false
+            clipboardDraft = ""
+        case .text(let s):
+            clipboardIsConcealed = false
+            clipboardDraft = s
+        }
     }
 
     public func pushTextToAndroid(_ rawText: String) {

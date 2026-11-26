@@ -1,7 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Floating Suzuri & Persimmon clipboard preview HUD triggered by ⌘⇧K so Mac never pushes blindly.
+/// Borderless NSPanel subclass that accepts full keyboard focus so TextEditor works smoothly.
+private final class KeyablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+/// Floating Suzuri & Persimmon editable clipboard preview HUD triggered by ⌘⇧K.
 @MainActor
 public final class ClipboardPreviewHUDController {
     public static let shared = ClipboardPreviewHUDController()
@@ -11,7 +17,7 @@ public final class ClipboardPreviewHUDController {
     private init() {}
 
     public func show(server: KazeServer) {
-        server.refreshClipboardPreview()
+        server.refreshClipboardPreview(force: true)
         close()
 
         let contentView = ClipboardPreviewHUDView(
@@ -19,11 +25,11 @@ public final class ClipboardPreviewHUDController {
             onDismiss: { [weak self] in self?.close() }
         )
         let hosting = NSHostingView(rootView: contentView)
-        hosting.frame = NSRect(x: 0, y: 0, width: 376, height: 224)
+        hosting.frame = NSRect(x: 0, y: 0, width: 384, height: 244)
 
-        let hud = NSPanel(
+        let hud = KeyablePanel(
             contentRect: hosting.frame,
-            styleMask: [.borderless, .nonactivatingPanel, .titled],
+            styleMask: [.borderless, .titled],
             backing: .buffered,
             defer: false
         )
@@ -37,7 +43,6 @@ public final class ClipboardPreviewHUDController {
         hud.isMovableByWindowBackground = true
         hud.contentView = hosting
 
-        // Position near top-center of active screen
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
             let x = visible.midX - hosting.frame.width / 2
@@ -61,6 +66,9 @@ private struct ClipboardPreviewHUDView: View {
     let onDismiss: () -> Void
 
     var body: some View {
+        let trimmed = server.clipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isUrl = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+
         ZStack {
             SuzuriGridBackground()
 
@@ -74,9 +82,8 @@ private struct ClipboardPreviewHUDView: View {
                             .foregroundStyle(SuzuriColors.ivory)
                     }
                     Spacer()
-                    if case .text(let s) = server.clipboardPreview {
-                        let isUrl = s.hasPrefix("http://") || s.hasPrefix("https://")
-                        Text(isUrl ? "URL" : "\(s.count)c")
+                    if !server.clipboardIsConcealed && !trimmed.isEmpty {
+                        Text(isUrl ? "URL" : "\(trimmed.count)c")
                             .font(.system(size: 9.5, design: .monospaced))
                             .foregroundStyle(SuzuriColors.persimmon)
                             .padding(.horizontal, 6)
@@ -86,60 +93,55 @@ private struct ClipboardPreviewHUDView: View {
                     }
                 }
 
-                // Preview box
-                Group {
-                    switch server.clipboardPreview {
-                    case .empty:
-                        Text("Mac clipboard is empty. Copy text or a link first.")
+                if server.clipboardIsConcealed {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SuzuriColors.persimmon)
+                        Text("Sensitive / password-manager clipboard item — hidden & blocked.")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(SuzuriColors.faint)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
-                            .background(SuzuriColors.surface)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                    case .concealedBlocked:
-                        HStack(spacing: 8) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(SuzuriColors.persimmon)
-                            Text("Sensitive / password-manager clipboard item — hidden & blocked.")
+                            .foregroundStyle(SuzuriColors.mist)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(11)
+                    .background(SuzuriColors.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.persimmon.opacity(0.5), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                } else {
+                    ZStack(alignment: .topLeading) {
+                        if server.clipboardDraft.isEmpty {
+                            Text("Mac clipboard is empty — type a note to push...")
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(SuzuriColors.mist)
+                                .foregroundStyle(SuzuriColors.faint)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .allowsHitTesting(false)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(11)
-                        .background(SuzuriColors.surface)
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.persimmon.opacity(0.5), lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                    case .text(let text):
-                        Text(text)
+                        TextEditor(text: $server.clipboardDraft)
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(SuzuriColors.ivory)
-                            .lineLimit(4)
-                            .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
-                            .padding(10)
-                            .background(SuzuriColors.surface)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.hairline, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 86)
                     }
+                    .background(SuzuriColors.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(SuzuriColors.hairline, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
 
                 HStack(spacing: 8) {
-                    if case .text(let text) = server.clipboardPreview {
+                    if !server.clipboardIsConcealed && !trimmed.isEmpty {
                         let canPush = server.isConnected
                         Button(action: {
-                            server.pushTextToAndroid(text)
+                            server.pushTextToAndroid(trimmed)
                             onDismiss()
                         }) {
                             HStack {
                                 Text(canPush ? "Push to \(server.connectedPeerName ?? "Phone")" : "Phone Not Connected")
                                     .font(.system(size: 12, weight: .bold))
                                 Spacer()
-                                Text("↵")
-                                    .font(.system(size: 11, design: .monospaced))
+                                Text("⌘↵")
+                                    .font(.system(size: 10.5, design: .monospaced))
                                     .opacity(0.8)
                             }
                             .foregroundStyle(canPush ? SuzuriColors.base : SuzuriColors.faint)
@@ -151,7 +153,7 @@ private struct ClipboardPreviewHUDView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!canPush)
-                        .keyboardShortcut(.defaultAction)
+                        .keyboardShortcut(.return, modifiers: [.command])
                     }
 
                     Button(action: onDismiss) {
@@ -170,7 +172,7 @@ private struct ClipboardPreviewHUDView: View {
             }
             .padding(14)
         }
-        .frame(width: 376)
+        .frame(width: 384)
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
