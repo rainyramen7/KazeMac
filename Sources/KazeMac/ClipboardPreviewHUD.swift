@@ -25,7 +25,8 @@ public final class ClipboardPreviewHUDController {
             onDismiss: { [weak self] in self?.close() }
         )
         let hosting = NSHostingView(rootView: contentView)
-        hosting.frame = NSRect(x: 0, y: 0, width: 384, height: 244)
+        let panelHeight: CGFloat = server.trustedPeers.count > 1 ? 286 : 244
+        hosting.frame = NSRect(x: 0, y: 0, width: 384, height: panelHeight)
 
         let hud = KeyablePanel(
             contentRect: hosting.frame,
@@ -93,6 +94,43 @@ private struct ClipboardPreviewHUDView: View {
                     }
                 }
 
+                // Multi-phone quick switcher in ⌘⇧K HUD (click or press ⌘1 / ⌘2 / ...)
+                if server.trustedPeers.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(server.trustedPeers.enumerated()), id: \.element.id) { index, peer in
+                                let isSelected = server.selectedTargetPeer?.fingerprintHex == peer.fingerprintHex
+                                let isLive = server.isPeerConnected(peer.fingerprintHex)
+                                Button(action: { server.selectTargetPeer(peer.fingerprintHex) }) {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(isLive ? SuzuriColors.celadon : SuzuriColors.faint)
+                                            .frame(width: 6, height: 6)
+                                        Text(server.displayName(for: peer))
+                                            .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
+                                            .foregroundStyle(isSelected ? SuzuriColors.ivory : SuzuriColors.mist)
+                                        if index < 9 {
+                                            Text("⌘\(index + 1)")
+                                                .font(.system(size: 9, design: .monospaced))
+                                                .foregroundStyle(SuzuriColors.faint)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(isSelected ? SuzuriColors.persimmonSoft : SuzuriColors.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(isSelected ? SuzuriColors.persimmon : SuzuriColors.hairline, lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                }
+                                .buttonStyle(.plain)
+                                .modifier(DigitShortcutModifier(index: index))
+                            }
+                        }
+                    }
+                }
+
                 if server.clipboardIsConcealed {
                     HStack(spacing: 8) {
                         Image(systemName: "lock.fill")
@@ -131,13 +169,14 @@ private struct ClipboardPreviewHUDView: View {
 
                 HStack(spacing: 8) {
                     if !server.clipboardIsConcealed && !trimmed.isEmpty {
-                        let targetName = server.connectedPeerName ?? server.trustedPeers.first?.deviceName ?? "Phone"
+                        let targetName = server.selectedTargetName
+                        let isLive = server.isSelectedTargetConnected
                         Button(action: {
                             server.pushTextToAndroid(trimmed)
                             onDismiss()
                         }) {
                             HStack {
-                                Text(server.isConnected ? "Push to \(targetName)" : "Queue for \(targetName)")
+                                Text(isLive ? "Push to \(targetName)" : "Queue for \(targetName)")
                                     .font(.system(size: 12, weight: .bold))
                                 Spacer()
                                 Text("⌘↵")
@@ -178,5 +217,17 @@ private struct ClipboardPreviewHUDView: View {
                 .stroke(SuzuriColors.hairline, lineWidth: 1)
         )
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct DigitShortcutModifier: ViewModifier {
+    let index: Int
+
+    func body(content: Content) -> some View {
+        if index >= 0 && index < 9, let scalar = String(index + 1).first {
+            content.keyboardShortcut(KeyEquivalent(scalar), modifiers: [.command])
+        } else {
+            content
+        }
     }
 }

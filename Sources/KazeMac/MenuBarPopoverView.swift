@@ -88,11 +88,15 @@ public struct MenuBarPopoverView: View {
 
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(server.isConnected ? SuzuriColors.celadon : SuzuriColors.faint)
+                            .fill(server.connectedCount > 0 ? SuzuriColors.celadon : SuzuriColors.faint)
                             .frame(width: 6, height: 6)
-                        if let peer = server.connectedPeerName {
-                            let msText = server.latencyMs.map { " · \($0)ms" } ?? ""
-                            Text("\(peer) · P-256\(msText)")
+                        if server.connectedCount > 1 {
+                            Text("\(server.connectedCount) phones live · P-256")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(SuzuriColors.celadon)
+                        } else if server.isSelectedTargetConnected {
+                            let msText = server.selectedTargetLatencyMs.map { " · \($0)ms" } ?? ""
+                            Text("\(server.selectedTargetName) · P-256\(msText)")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(SuzuriColors.celadon)
                         } else {
@@ -125,6 +129,11 @@ public struct MenuBarPopoverView: View {
 
     private var mainControlView: some View {
         VStack(alignment: .leading, spacing: 11) {
+            // Target Phone Switcher (shown whenever 2+ phones are paired)
+            if server.trustedPeers.count > 1 {
+                targetPhoneSwitcher
+            }
+
             // Live Clipboard Preview Card (always verify clipboard before pushing)
             clipboardPreviewCard
 
@@ -134,9 +143,9 @@ public struct MenuBarPopoverView: View {
                     Text(server.showJapaneseLabels ? "ファイルをドロップ · Drop or Pick File" : "Drop or Pick File to Send")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(SuzuriColors.ivory)
-                    Text(server.isConnected
-                         ? "Concealed passwords auto-skipped · LAN only"
-                         : "Phone offline? Files & clips queue automatically")
+                    Text(server.isSelectedTargetConnected
+                         ? "Target: \(server.selectedTargetName) · LAN only"
+                         : "\(server.selectedTargetName) offline · files queue automatically")
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(SuzuriColors.faint)
                 }
@@ -224,7 +233,8 @@ public struct MenuBarPopoverView: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text(item.direction == .fromAndroid ? "↓ PHONE · \(item.badge)" : "↑ SENT · \(item.badge)")
+                    let prefix = item.direction == .fromAndroid ? "↓ \(item.peerName)" : "↑ \(item.peerName)"
+                    Text("\(prefix) · \(item.badge)")
                         .font(.system(size: 9, weight: .medium, design: .monospaced))
                         .foregroundStyle(item.direction == .fromAndroid ? SuzuriColors.persimmon : SuzuriColors.mist)
                         .padding(.horizontal, 5)
@@ -531,16 +541,17 @@ public struct MenuBarPopoverView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 if !trimmed.isEmpty {
-                    let targetName = server.connectedPeerName ?? server.trustedPeers.first?.deviceName ?? "Phone"
+                    let targetName = server.selectedTargetName
+                    let isTargetLive = server.isSelectedTargetConnected
                     Button(action: { server.pushTextToAndroid(trimmed) }) {
                         HStack {
-                            Text(server.isConnected
+                            Text(isTargetLive
                                  ? (server.showJapaneseLabels ? "送る · Push Above to \(targetName)" : "Push Above to \(targetName)")
                                  : (server.showJapaneseLabels ? "待機 · Queue for \(targetName)" : "Queue for \(targetName)"))
                                 .font(.system(size: 12, weight: .bold))
                                 .lineLimit(1)
                             Spacer()
-                            Image(systemName: server.isConnected ? "arrow.right" : "tray.and.arrow.down")
+                            Image(systemName: isTargetLive ? "arrow.right" : "tray.and.arrow.down")
                                 .font(.system(size: 11, weight: .bold))
                         }
                         .foregroundStyle(SuzuriColors.base)
@@ -558,6 +569,65 @@ public struct MenuBarPopoverView: View {
         .background(SuzuriColors.surface)
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(SuzuriColors.hairline, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 11))
+    }
+
+    // MARK: - Target Phone Switcher
+
+    private var targetPhoneSwitcher: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(server.showJapaneseLabels ? "送信先 · TARGET PHONE" : "TARGET PHONE")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(SuzuriColors.faint)
+                Spacer()
+                Text("Click to switch")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(SuzuriColors.faint)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(server.trustedPeers) { peer in
+                        let isSelected = server.selectedTargetPeer?.fingerprintHex == peer.fingerprintHex
+                        let isLive = server.isPeerConnected(peer.fingerprintHex)
+                        let qCount = server.queuedCount(for: peer.fingerprintHex)
+
+                        Button(action: { server.selectTargetPeer(peer.fingerprintHex) }) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isLive ? SuzuriColors.celadon : SuzuriColors.faint)
+                                    .frame(width: 6, height: 6)
+
+                                Text(server.displayName(for: peer))
+                                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                                    .foregroundStyle(isSelected ? SuzuriColors.ivory : SuzuriColors.mist)
+                                    .lineLimit(1)
+
+                                if qCount > 0 {
+                                    Text("\(qCount)")
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(SuzuriColors.base)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(SuzuriColors.persimmon)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(isSelected ? SuzuriColors.persimmonSoft : SuzuriColors.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isSelected ? SuzuriColors.persimmon : SuzuriColors.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Queued Outbound Section
@@ -584,7 +654,7 @@ public struct MenuBarPopoverView: View {
                 ForEach(server.outboundQueue.prefix(4)) { item in
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("QUEUED · \(item.badge)")
+                            Text("QUEUED → \(item.targetDeviceName) · \(item.badge)")
                                 .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(SuzuriColors.persimmon)
                                 .padding(.horizontal, 5)
