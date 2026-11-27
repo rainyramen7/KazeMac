@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.1.0}"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
@@ -9,7 +9,7 @@ STAGING_DIR="$(mktemp -d /tmp/kazemac-dmg.XXXXXX)"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 
 cd "$ROOT_DIR"
-./scripts/build-app.sh
+./scripts/build-app.sh "$VERSION"
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"

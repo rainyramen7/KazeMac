@@ -4,7 +4,10 @@ import SwiftUI
 
 public struct QRCodeView: View {
     public let content: String
-    private let context = CIContext()
+    /// Shared software-rendered CIContext avoids Metal shader cache spin-up & repeated allocations.
+    private static let context = CIContext(options: [.useSoftwareRenderer: true])
+
+    @State private var cachedImage: NSImage?
 
     public init(content: String) {
         self.content = content
@@ -12,7 +15,7 @@ public struct QRCodeView: View {
 
     public var body: some View {
         Group {
-            if let image = generateQRImage(from: content) {
+            if let image = cachedImage {
                 Image(nsImage: image)
                     .interpolation(.none)
                     .resizable()
@@ -23,9 +26,17 @@ public struct QRCodeView: View {
                     .foregroundStyle(SuzuriColors.mist)
             }
         }
+        .onAppear {
+            if cachedImage == nil {
+                cachedImage = Self.generateQRImage(from: content)
+            }
+        }
+        .onChange(of: content) { _, newValue in
+            cachedImage = Self.generateQRImage(from: newValue)
+        }
     }
 
-    private func generateQRImage(from string: String) -> NSImage? {
+    private static func generateQRImage(from string: String) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"

@@ -71,15 +71,18 @@ public struct QueuedOutboundItem: Identifiable, Sendable {
     }
 }
 
-private final class IncomingFileTransfer {
+private final class IncomingFileTransfer: @unchecked Sendable {
     let id: String
     let originalName: String
     let sanitizedName: String
     let expectedSize: Int64
     let tempURL: URL
     let handle: FileHandle
-    var hasher = SHA256()
-    var bytesReceived: Int64 = 0
+    private var hasher = SHA256()
+    private(set) var bytesReceived: Int64 = 0
+    private var lastReportedProgress: Double = 0
+    private var lastReportedAt: CFAbsoluteTime = 0
+    private var isClosed: Bool = false
 
     init(id: String, originalName: String, expectedSize: Int64) throws {
         self.id = id
@@ -93,34 +96,52 @@ private final class IncomingFileTransfer {
         self.handle = try FileHandle(forWritingTo: tempURL)
     }
 
-    func append(_ chunk: Data) throws {
+    /// Appends a raw slice without extra copies and returns a throttled progress value (every >=2% or >=80ms).
+    func append(_ chunk: Data) throws -> Double? {
         hasher.update(data: chunk)
         try handle.write(contentsOf: chunk)
         bytesReceived += Int64(chunk.count)
+        guard expectedSize > 0 else { return nil }
+        let progress = min(0.99, Double(bytesReceived) / Double(expectedSize))
+        let now = CFAbsoluteTimeGetCurrent()
+        if progress - lastReportedProgress >= 0.02 || now - lastReportedAt >= 0.08 {
+            lastReportedProgress = progress
+            lastReportedAt = now
+            return progress
+        }
+        return nil
     }
 
     func finish() -> String {
-        try? handle.close()
+        if !isClosed {
+            try? handle.close()
+            isClosed = true
+        }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     func abort() {
-        try? handle.close()
+        if !isClosed {
+            try? handle.close()
+            isClosed = true
+        }
         try? FileManager.default.removeItem(at: tempURL)
     }
 }
 
 /// Active authenticated session for a single connected Android phone.
-private final class PeerSession {
+/// File chunk writes and AES-GCM decryption happen on KazeServer's background netQueue to keep MainActor free.
+private final class PeerSession: @unchecked Sendable {
     let fingerprintHex: String
     let deviceName: String
     let connection: NWConnection
     let cipher: KazeSessionCipher
-    var incomingFiles: [String: IncomingFileTransfer] = [:]
-    var pingTimer: Timer?
     var lastPingSentAt: Date?
     var isDrainingQueue: Bool = false
+
+    private let filesLock = NSLock()
+    private var incomingFiles: [String: IncomingFileTransfer] = [:]
 
     init(fingerprintHex: String, deviceName: String, connection: NWConnection, cipher: KazeSessionCipher) {
         self.fingerprintHex = fingerprintHex.lowercased()
@@ -129,19 +150,59 @@ private final class PeerSession {
         self.cipher = cipher
     }
 
+    func startIncomingFile(_ transfer: IncomingFileTransfer) -> Bool {
+        filesLock.lock()
+        defer { filesLock.unlock() }
+        if let existing = incomingFiles.removeValue(forKey: transfer.id) {
+            existing.abort()
+        }
+        guard incomingFiles.count < 4 else {
+            transfer.abort()
+            return false
+        }
+        incomingFiles[transfer.id] = transfer
+        return true
+    }
+
+    func appendIncomingChunk(transferId: String, chunk: Data) -> Result<Double?, Error>? {
+        filesLock.lock()
+        guard let transfer = incomingFiles[transferId] else {
+            filesLock.unlock()
+            return nil
+        }
+        filesLock.unlock()
+        do {
+            let throttledProgress = try transfer.append(chunk)
+            return .success(throttledProgress)
+        } catch {
+            removeIncomingFile(id: transferId)?.abort()
+            return .failure(error)
+        }
+    }
+
+    func removeIncomingFile(id: String) -> IncomingFileTransfer? {
+        filesLock.lock()
+        defer { filesLock.unlock() }
+        return incomingFiles.removeValue(forKey: id)
+    }
+
     func teardown() {
-        pingTimer?.invalidate()
-        pingTimer = nil
-        for (_, transfer) in incomingFiles {
+        filesLock.lock()
+        let activeTransfers = incomingFiles.values
+        incomingFiles.removeAll()
+        filesLock.unlock()
+        for transfer in activeTransfers {
             transfer.abort()
         }
-        incomingFiles.removeAll()
+        connection.stateUpdateHandler = nil
         connection.cancel()
     }
 }
 
 @MainActor
 public final class KazeServer: ObservableObject {
+    public static let maxClipboardBytes = 512 * 1024 // 512 KB cap
+
     @Published public var isListening: Bool = false
     @Published public var listenPort: Int = 51820
     @Published public var localIPAddress: String = "127.0.0.1"
@@ -165,6 +226,8 @@ public final class KazeServer: ObservableObject {
     @Published public var pairingSecondsRemaining: Int = 0
 
     private var lastPasteboardChangeCount: Int = -1
+    private var pulseResetTask: Task<Void, Never>?
+    private var statusResetTask: Task<Void, Never>?
 
     public let identity: KazeIdentity
     public let deviceName: String
@@ -172,9 +235,10 @@ public final class KazeServer: ObservableObject {
     private let pairingManager = PairingSessionManager(ttlSeconds: 60, maxAttempts: 3)
 
     private var listener: NWListener?
-    private let netQueue = DispatchQueue(label: "com.kaze.mac.network")
+    private let netQueue = DispatchQueue(label: "com.kaze.mac.network", qos: .userInitiated)
     private var sessions: [String: PeerSession] = [:]
     private var pairingTimer: Timer?
+    private var sharedKeepaliveTimer: Timer?
     private var hotkeyManager: GlobalHotkeyManager?
 
     public init() {
@@ -184,6 +248,8 @@ public final class KazeServer: ObservableObject {
         self.trustedPeers = peerStore.allPeers()
         self.selectedTargetFingerprint = self.trustedPeers.first?.fingerprintHex
         self.localIPAddress = Self.detectLANIPv4() ?? "127.0.0.1"
+
+        Self.sweepStaleIncomingTempDir()
 
         self.hotkeyManager = GlobalHotkeyManager { [weak self] in
             Task { @MainActor in
@@ -272,7 +338,8 @@ public final class KazeServer: ObservableObject {
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
+        // Android uses standard LAN Wi-Fi; keep Apple AWDL peer-to-peer radio off for better battery life.
+        params.includePeerToPeer = false
 
         do {
             let preferredPort = NWEndpoint.Port(rawValue: 51820)
@@ -288,20 +355,24 @@ public final class KazeServer: ObservableObject {
             txt["fp"] = String(identity.fingerprintHex.prefix(16))
             nwListener.service = NWListener.Service(name: deviceName, type: "_kaze._tcp", txtRecord: txt)
 
-            nwListener.stateUpdateHandler = { [weak self] state in
+            nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
                 Task { @MainActor in
                     guard let self else { return }
                     switch state {
                     case .ready:
                         self.isListening = true
-                        if let port = nwListener.port {
+                        if let port = nwListener?.port {
                             self.listenPort = Int(port.rawValue)
                         }
                     case .failed(let error):
                         self.isListening = false
+                        nwListener?.stateUpdateHandler = nil
+                        nwListener?.newConnectionHandler = nil
                         self.showStatus("Listener failed: \(error.localizedDescription)", isError: true)
                     case .cancelled:
                         self.isListening = false
+                        nwListener?.stateUpdateHandler = nil
+                        nwListener?.newConnectionHandler = nil
                     default:
                         break
                     }
@@ -322,12 +393,17 @@ public final class KazeServer: ObservableObject {
     }
 
     public func stopServer() {
+        cancelPairingSession()
+        sharedKeepaliveTimer?.invalidate()
+        sharedKeepaliveTimer = nil
         for (_, session) in sessions {
             session.teardown()
         }
         sessions.removeAll()
         connectedFingerprints.removeAll()
         peerLatencies.removeAll()
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
         listener = nil
         isListening = false
@@ -350,17 +426,21 @@ public final class KazeServer: ObservableObject {
         pairingSecondsRemaining = 60
 
         pairingTimer?.invalidate()
-        pairingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 if let active = self.pairingManager.currentSession() {
                     let rem = max(0, Int(ceil(active.expiresAt.timeIntervalSinceNow)))
-                    self.pairingSecondsRemaining = rem
+                    if self.pairingSecondsRemaining != rem {
+                        self.pairingSecondsRemaining = rem
+                    }
                 } else {
                     self.cancelPairingSession()
                 }
             }
         }
+        timer.tolerance = 0.2
+        pairingTimer = timer
     }
 
     public func cancelPairingSession() {
@@ -419,6 +499,10 @@ public final class KazeServer: ObservableObject {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             showStatus("Mac clipboard has no text to push", isError: true)
+            return
+        }
+        guard text.utf8.count <= Self.maxClipboardBytes else {
+            showStatus("Clipboard text exceeds 512 KB limit — drop as file instead", isError: true)
             return
         }
         guard let target = selectedTargetPeer else {
@@ -509,7 +593,10 @@ public final class KazeServer: ObservableObject {
     private func sendFileNow(url: URL, to session: PeerSession, displayTarget: String) async -> Bool {
         let targetFp = session.fingerprintHex
         guard sessions[targetFp] === session else { return false }
+        let connection = session.connection
+        let cipher = session.cipher
         let scoped = url.startAccessingSecurityScopedResource()
+
         return await Task.detached(priority: .userInitiated) { [weak self] () -> Bool in
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
@@ -528,15 +615,18 @@ public final class KazeServer: ObservableObject {
                     mimeType: Self.guessMimeType(for: url),
                     fileSize: fileSize
                 )
+                let startRaw = try KazeWireCodec.encodeControlFrame(startEnv)
+                try await self.sendEncryptedFrameDirect(startRaw, on: connection, cipher: cipher)
                 await MainActor.run {
                     self.transferProgress = 0.02
-                    self.sendEnvelope(startEnv, on: session)
                 }
 
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
                 var hasher = SHA256()
                 var sent: Int64 = 0
+                var lastProgressReported: Double = 0.02
+                var lastProgressAt = CFAbsoluteTimeGetCurrent()
                 let chunkSize = 64 * 1024
 
                 while true {
@@ -544,11 +634,18 @@ public final class KazeServer: ObservableObject {
                     if chunk.isEmpty { break }
                     hasher.update(data: chunk)
                     let rawFrame = KazeWireCodec.encodeFileChunkFrame(transferId: transferId, chunk: chunk)
-                    try await self.sendEncryptedRawFrame(rawFrame, targetFingerprint: targetFp)
+                    try await self.sendEncryptedFrameDirect(rawFrame, on: connection, cipher: cipher)
                     sent += Int64(chunk.count)
-                    let progress = fileSize > 0 ? Double(sent) / Double(fileSize) : 1.0
-                    await MainActor.run {
-                        self.transferProgress = min(0.99, progress)
+                    if fileSize > 0 {
+                        let progress = min(0.99, Double(sent) / Double(fileSize))
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if progress - lastProgressReported >= 0.02 || now - lastProgressAt >= 0.08 {
+                            lastProgressReported = progress
+                            lastProgressAt = now
+                            await MainActor.run {
+                                self.transferProgress = progress
+                            }
+                        }
                     }
                 }
 
@@ -561,8 +658,10 @@ public final class KazeServer: ObservableObject {
                     fileSize: totalSent,
                     sha256Hex: shaHex
                 )
+                let endRaw = try KazeWireCodec.encodeControlFrame(endEnv)
+                try await self.sendEncryptedFrameDirect(endRaw, on: connection, cipher: cipher)
+
                 await MainActor.run {
-                    self.sendEnvelope(endEnv, on: session)
                     self.transferProgress = nil
                     let ext = url.pathExtension.uppercased()
                     self.prependHistory(SessionBreezeItem(
@@ -667,13 +766,14 @@ public final class KazeServer: ObservableObject {
     // MARK: - Connection & Handshake
 
     private func handleNewConnection(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let connection else { return }
                 switch state {
                 case .ready:
                     self.performServerHandshake(on: connection)
                 case .failed, .cancelled:
+                    connection.stateUpdateHandler = nil
                     if let fp = self.sessions.first(where: { $0.value.connection === connection })?.key {
                         self.disconnectPeer(fingerprintHex: fp)
                     }
@@ -693,11 +793,29 @@ public final class KazeServer: ObservableObject {
             pairingManager: pairingManager
         )
 
+        // Guard against stalled / half-open unauthenticated LAN connections leaking FDs
+        let timeoutTask = Task { [weak self, weak connection] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled, let self, let connection else { return }
+            let isAuthenticated = await MainActor.run {
+                self.sessions.values.contains { $0.connection === connection }
+            }
+            if !isAuthenticated {
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
+        }
+
         readLengthPrefixedFrame(from: connection) { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self else {
+                    timeoutTask.cancel()
+                    return
+                }
                 switch result {
                 case .failure:
+                    timeoutTask.cancel()
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
                 case .success(let helloData):
                     do {
@@ -706,13 +824,17 @@ public final class KazeServer: ObservableObject {
                         let serverHelloBytes = try JSONEncoder().encode(serverHello)
                         self.writeLengthPrefixedFrame(serverHelloBytes, to: connection) { err in
                             if err != nil {
+                                timeoutTask.cancel()
+                                connection.stateUpdateHandler = nil
                                 connection.cancel()
                                 return
                             }
                             self.readLengthPrefixedFrame(from: connection) { authRes in
                                 Task { @MainActor in
+                                    timeoutTask.cancel()
                                     switch authRes {
                                     case .failure:
+                                        connection.stateUpdateHandler = nil
                                         connection.cancel()
                                     case .success(let authData):
                                         do {
@@ -720,6 +842,7 @@ public final class KazeServer: ObservableObject {
                                             let hsResult = try handshake.handleClientAuth(clientAuth)
                                             self.promoteAuthenticatedConnection(connection, result: hsResult)
                                         } catch {
+                                            connection.stateUpdateHandler = nil
                                             connection.cancel()
                                             self.showStatus("Peer auth rejected", isError: true)
                                         }
@@ -728,11 +851,14 @@ public final class KazeServer: ObservableObject {
                             }
                         }
                     } catch {
+                        timeoutTask.cancel()
                         if let rejectBytes = try? JSONEncoder().encode(HandshakeReject(error: error.localizedDescription)) {
                             self.writeLengthPrefixedFrame(rejectBytes, to: connection) { _ in
+                                connection.stateUpdateHandler = nil
                                 connection.cancel()
                             }
                         } else {
+                            connection.stateUpdateHandler = nil
                             connection.cancel()
                         }
                         self.showStatus("Rejected untrusted peer", isError: true)
@@ -744,7 +870,6 @@ public final class KazeServer: ObservableObject {
 
     private func promoteAuthenticatedConnection(_ connection: NWConnection, result: HandshakeResult) {
         let fp = result.peerFingerprintHex.lowercased()
-        // Only replace an older socket from the SAME phone; keep all other phones connected!
         if let existing = sessions[fp], existing.connection !== connection {
             existing.teardown()
         }
@@ -759,7 +884,6 @@ public final class KazeServer: ObservableObject {
         connectedFingerprints.insert(fp)
         trustedPeers = peerStore.allPeers()
 
-        // Auto-select newly paired phone, or switch selection if previously selected phone wasn't connected
         if result.wasNewPairing || selectedTargetFingerprint == nil || !isSelectedTargetConnected {
             selectedTargetFingerprint = fp
         }
@@ -772,7 +896,8 @@ public final class KazeServer: ObservableObject {
         }
 
         triggerPersimmonPulse()
-        startKeepalivePing(for: session)
+        sendPing(to: session)
+        ensureSharedKeepaliveTimer()
         receiveNextEncryptedFrame(on: session)
         drainOutboundQueue(for: session)
     }
@@ -785,23 +910,31 @@ public final class KazeServer: ObservableObject {
         connectedFingerprints.remove(fp)
         peerLatencies.removeValue(forKey: fp)
         if sessions.isEmpty {
+            sharedKeepaliveTimer?.invalidate()
+            sharedKeepaliveTimer = nil
             transferProgress = nil
         }
-        // If another paired phone is still live and user was targeting the one that left, keep user's selection
-        // so they can still queue to it, unless nothing was selected.
         syncSelectedTarget()
     }
 
-    private func startKeepalivePing(for session: PeerSession) {
-        session.pingTimer?.invalidate()
-        sendPing(to: session)
-        let fp = session.fingerprintHex
-        session.pingTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+    /// Single coalesced 30s keepalive timer across all connected phones (stops completely when idle).
+    private func ensureSharedKeepaliveTimer() {
+        guard sharedKeepaliveTimer == nil, !sessions.isEmpty else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let active = self.sessions[fp] else { return }
-                self.sendPing(to: active)
+                guard let self else { return }
+                if self.sessions.isEmpty {
+                    self.sharedKeepaliveTimer?.invalidate()
+                    self.sharedKeepaliveTimer = nil
+                    return
+                }
+                for (_, session) in self.sessions {
+                    self.sendPing(to: session)
+                }
             }
         }
+        timer.tolerance = 5.0
+        sharedKeepaliveTimer = timer
     }
 
     private func sendPing(to session: PeerSession) {
@@ -810,52 +943,65 @@ public final class KazeServer: ObservableObject {
         sendEnvelope(KazeEnvelope(type: "ping"), on: session)
     }
 
-    // MARK: - Encrypted Framing Loop
+    // MARK: - Encrypted Framing Loop (Decrypt & File Chunk I/O off MainActor)
 
-    private func receiveNextEncryptedFrame(on session: PeerSession) {
+    private nonisolated func receiveNextEncryptedFrame(on session: PeerSession) {
         let fp = session.fingerprintHex
         readLengthPrefixedFrame(from: session.connection) { [weak self] result in
-            Task { @MainActor in
-                guard let self, self.sessions[fp] === session else { return }
-                switch result {
-                case .failure:
-                    self.disconnectPeer(fingerprintHex: fp)
-                case .success(let encrypted):
-                    do {
-                        let plaintext = try session.cipher.open(encrypted)
-                        self.handleDecryptedFrame(plaintext, from: session)
+            guard let self else { return }
+            switch result {
+            case .failure:
+                Task { @MainActor in
+                    if self.sessions[fp] === session {
+                        self.disconnectPeer(fingerprintHex: fp)
+                    }
+                }
+            case .success(let encrypted):
+                // Decrypt & process high-frequency file chunks right here on netQueue (off MainActor)
+                do {
+                    let plaintext = try session.cipher.open(encrypted)
+                    guard let firstByte = plaintext.first,
+                          let frameType = KazeFrameType(rawValue: firstByte) else {
                         self.receiveNextEncryptedFrame(on: session)
-                    } catch {
+                        return
+                    }
+
+                    switch frameType {
+                    case .fileChunk:
+                        if let decoded = KazeWireCodec.decodeFileChunkFrame(plaintext),
+                           let chunkResult = session.appendIncomingChunk(transferId: decoded.transferId, chunk: decoded.chunk) {
+                            switch chunkResult {
+                            case .success(let throttledProgress):
+                                if let progress = throttledProgress {
+                                    Task { @MainActor in
+                                        self.transferProgress = progress
+                                    }
+                                }
+                            case .failure:
+                                Task { @MainActor in
+                                    self.transferProgress = nil
+                                }
+                            }
+                        }
+                        self.receiveNextEncryptedFrame(on: session)
+
+                    case .jsonControl:
+                        let jsonBytes = plaintext.dropFirst()
+                        if let env = try? JSONDecoder().decode(KazeEnvelope.self, from: jsonBytes) {
+                            Task { @MainActor in
+                                guard self.sessions[fp] === session else { return }
+                                self.handleEnvelope(env, from: session)
+                            }
+                        }
+                        self.receiveNextEncryptedFrame(on: session)
+                    }
+                } catch {
+                    Task { @MainActor in
+                        guard self.sessions[fp] === session else { return }
                         self.showStatus("Integrity error — dropped \(session.deviceName)", isError: true)
                         self.disconnectPeer(fingerprintHex: fp)
                     }
                 }
-            }
-        }
-    }
-
-    private func handleDecryptedFrame(_ payload: Data, from session: PeerSession) {
-        guard let firstByte = payload.first,
-              let frameType = KazeFrameType(rawValue: firstByte) else { return }
-
-        switch frameType {
-        case .jsonControl:
-            let jsonBytes = payload.dropFirst()
-            guard let env = try? JSONDecoder().decode(KazeEnvelope.self, from: jsonBytes) else { return }
-            handleEnvelope(env, from: session)
-
-        case .fileChunk:
-            guard let decoded = KazeWireCodec.decodeFileChunkFrame(payload),
-                  let transfer = session.incomingFiles[decoded.transferId] else { return }
-            do {
-                try transfer.append(decoded.chunk)
-                if transfer.expectedSize > 0 {
-                    transferProgress = min(0.99, Double(transfer.bytesReceived) / Double(transfer.expectedSize))
-                }
-            } catch {
-                transfer.abort()
-                session.incomingFiles.removeValue(forKey: decoded.transferId)
-                transferProgress = nil
             }
         }
     }
@@ -870,7 +1016,10 @@ public final class KazeServer: ObservableObject {
 
         case "pong":
             if let sentAt = session.lastPingSentAt {
-                peerLatencies[fp] = max(1, Int(Date().timeIntervalSince(sentAt) * 1000))
+                let ms = max(1, Int(Date().timeIntervalSince(sentAt) * 1000))
+                if peerLatencies[fp] != ms {
+                    peerLatencies[fp] = ms
+                }
             }
 
         case "clipboard":
@@ -895,14 +1044,17 @@ public final class KazeServer: ObservableObject {
             let size = env.fileSize ?? 0
             do {
                 let transfer = try IncomingFileTransfer(id: env.id, originalName: name, expectedSize: size)
-                session.incomingFiles[env.id] = transfer
-                transferProgress = 0.02
+                if session.startIncomingFile(transfer) {
+                    transferProgress = 0.02
+                } else {
+                    showStatus("Too many concurrent incoming files", isError: true)
+                }
             } catch {
                 showStatus("Failed to stage incoming file", isError: true)
             }
 
         case "file_end":
-            guard let transfer = session.incomingFiles.removeValue(forKey: env.id) else { return }
+            guard let transfer = session.removeIncomingFile(id: env.id) else { return }
             transferProgress = nil
             let computedHash = transfer.finish()
             if let expected = env.sha256Hex?.lowercased(), expected != computedHash {
@@ -979,17 +1131,14 @@ public final class KazeServer: ObservableObject {
         writeLengthPrefixedFrame(sealed, to: session.connection) { _ in }
     }
 
-    private func sendEncryptedRawFrame(_ raw: Data, targetFingerprint: String) async throws {
-        let pair: (NWConnection, KazeSessionCipher)? = await MainActor.run {
-            guard let session = self.sessions[targetFingerprint] else { return nil }
-            return (session.connection, session.cipher)
-        }
-        guard let (conn, cipher) = pair else {
-            throw KazeCryptoError.handshakeFailed("Disconnected")
-        }
+    private nonisolated func sendEncryptedFrameDirect(
+        _ raw: Data,
+        on connection: NWConnection,
+        cipher: KazeSessionCipher
+    ) async throws {
         let sealed = try cipher.seal(raw)
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            writeLengthPrefixedFrame(sealed, to: conn) { err in
+            writeLengthPrefixedFrame(sealed, to: connection) { err in
                 if let err { cont.resume(throwing: err) }
                 else { cont.resume() }
             }
@@ -1044,19 +1193,27 @@ public final class KazeServer: ObservableObject {
         })
     }
 
-    // MARK: - UI Helpers
+    // MARK: - UI & Cleanup Helpers
 
     private func prependHistory(_ item: SessionBreezeItem) {
         sessionHistory.insert(item, at: 0)
         if sessionHistory.count > 12 {
+            let evicted = sessionHistory.suffix(from: 12)
+            for old in evicted {
+                if case .file(_, _, _, let tempURL?) = old.kind {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+            }
             sessionHistory = Array(sessionHistory.prefix(12))
         }
     }
 
     private func triggerPersimmonPulse() {
         pulsePersimmon = true
-        Task {
+        pulseResetTask?.cancel()
+        pulseResetTask = Task {
             try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
             pulsePersimmon = false
         }
     }
@@ -1064,12 +1221,19 @@ public final class KazeServer: ObservableObject {
     private func showStatus(_ msg: String, isError: Bool) {
         statusBanner = msg
         statusIsError = isError
-        Task {
+        statusResetTask?.cancel()
+        statusResetTask = Task {
             try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
             if statusBanner == msg {
                 statusBanner = nil
             }
         }
+    }
+
+    private static func sweepStaleIncomingTempDir() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("KazeIncoming", isDirectory: true)
+        try? FileManager.default.removeItem(at: tempDir)
     }
 
     public static func detectLANIPv4() -> String? {
