@@ -5,6 +5,7 @@ import Foundation
 import KazeCore
 import Network
 import Observation
+import ServiceManagement
 import SwiftUI
 import SystemConfiguration
 
@@ -225,6 +226,7 @@ public final class KazeServer {
     public var outboundQueue: [QueuedOutboundItem] = []
     public var trustedPeers: [TrustedPeer] = []
     public var showJapaneseLabels: Bool = true
+    public var launchAtLogin: Bool = false
     public var pulsePersimmon: Bool = false
     public var clipboardDraft: String = ""
     public var clipboardIsConcealed: Bool = false
@@ -245,6 +247,9 @@ public final class KazeServer {
     @ObservationIgnored private let pairingManager = PairingSessionManager(ttlSeconds: 60, maxAttempts: 3)
 
     @ObservationIgnored private var listener: NWListener?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var listenerRestartTask: Task<Void, Never>?
     @ObservationIgnored private let netQueue = DispatchQueue(label: "com.kaze.mac.network", qos: .userInitiated)
     @ObservationIgnored private let netQueueEncoder = JSONEncoder()
     @ObservationIgnored private let netQueueDecoder = JSONDecoder()
@@ -254,11 +259,16 @@ public final class KazeServer {
     @ObservationIgnored private var hotkeyManager: GlobalHotkeyManager?
 
     public init() {
+        // Never allow macOS Automatic/Sudden Termination to silently kill the menu-bar listener
+        ProcessInfo.processInfo.disableAutomaticTermination("KazeMac menu-bar listener")
+        ProcessInfo.processInfo.disableSuddenTermination()
+
         self.deviceName = Self.fastComputerName()
         self.peerStore = TrustedPeerStore()
         self.trustedPeers = peerStore.allPeers()
         self.selectedTargetFingerprint = self.trustedPeers.first?.fingerprintHex
         self.localIPAddress = Self.detectLANIPv4() ?? "127.0.0.1"
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         self.hotkeyManager = GlobalHotkeyManager { [weak self] in
             Task { @MainActor in
@@ -266,6 +276,8 @@ public final class KazeServer {
                 ClipboardPreviewHUDController.shared.show(server: self)
             }
         }
+
+        installWakeAndNetworkObservers()
 
         // Load Keychain identity & sweep stale temp files off the main thread so launch never stalls
         Task { @MainActor [weak self] in
@@ -277,6 +289,65 @@ public final class KazeServer {
             self.identity = loadedIdentity
             self.startServer()
         }
+    }
+
+    public func toggleLaunchAtLogin() {
+        do {
+            if launchAtLogin {
+                try SMAppService.mainApp.unregister()
+                launchAtLogin = false
+                showStatus("Launch at Login disabled", isError: false)
+            } else {
+                try SMAppService.mainApp.register()
+                launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                if launchAtLogin {
+                    showStatus("Launch at Login enabled", isError: false)
+                } else {
+                    showStatus("Approve Kaze in System Settings → Login Items", isError: false)
+                }
+            }
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            showStatus("Login item error: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func installWakeAndNetworkObservers() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // Refresh LAN IP after sleep/wake and re-bind listener + Bonjour if needed
+                let freshIP = Self.detectLANIPv4() ?? "127.0.0.1"
+                let ipChanged = (freshIP != self.localIPAddress)
+                self.localIPAddress = freshIP
+                if self.identity != nil && (!self.isListening || ipChanged) {
+                    self.startServer()
+                }
+            }
+        }
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                let freshIP = Self.detectLANIPv4() ?? "127.0.0.1"
+                if freshIP != self.localIPAddress {
+                    self.localIPAddress = freshIP
+                    if self.identity != nil && !self.isListening {
+                        self.startServer()
+                    }
+                } else if self.identity != nil && !self.isListening {
+                    self.startServer()
+                }
+            }
+        }
+        monitor.start(queue: netQueue)
+        self.pathMonitor = monitor
     }
 
     // MARK: - Multi-Phone Target Selection Helpers
@@ -390,6 +461,13 @@ public final class KazeServer {
                         nwListener?.stateUpdateHandler = nil
                         nwListener?.newConnectionHandler = nil
                         self.showStatus("Listener failed: \(error.localizedDescription)", isError: true)
+                        // Automatically recover listener after transient network/sleep failure
+                        self.listenerRestartTask?.cancel()
+                        self.listenerRestartTask = Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(2))
+                            guard !Task.isCancelled, let self, !self.isListening else { return }
+                            self.startServer()
+                        }
                     case .cancelled:
                         self.isListening = false
                         nwListener?.stateUpdateHandler = nil

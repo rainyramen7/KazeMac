@@ -24,7 +24,8 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreImage"),
-                .linkedFramework("SystemConfiguration")
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("ServiceManagement")
             ]
         ),
         .testTarget(

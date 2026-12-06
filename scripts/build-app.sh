@@ -60,6 +60,7 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH="/tmp/kaze-clang-cache" swiftc \
   -framework CoreImage \
   -framework SwiftUI \
   -framework SystemConfiguration \
+  -framework ServiceManagement \
   -o "$BUILD_TMP/KazeMac"
 
 strip -x "$BUILD_TMP/KazeMac" || true
@@ -93,6 +94,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>14.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSSupportsAutomaticTermination</key>
+  <false/>
+  <key>NSSupportsSuddenTermination</key>
+  <false/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Kaze uses your local Wi-Fi network to exchange encrypted clipboard snippets and files directly with your paired Android phone.</string>
   <key>NSBonjourServices</key>

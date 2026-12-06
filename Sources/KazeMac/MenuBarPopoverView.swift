@@ -446,6 +446,16 @@ public struct MenuBarPopoverView: View {
 
             Spacer()
 
+            Button(server.launchAtLogin ? "Login: ON" : "Login: OFF") {
+                server.toggleLaunchAtLogin()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(server.launchAtLogin ? SuzuriColors.celadon : SuzuriColors.faint)
+            .help("Start Kaze automatically when you log in")
+
+            Text("·").foregroundStyle(SuzuriColors.hairline)
+
             Button(server.showJapaneseLabels ? "JP: ON" : "JP: OFF") {
                 server.showJapaneseLabels.toggle()
             }
