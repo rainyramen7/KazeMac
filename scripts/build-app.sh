@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.1.1}"
+VERSION="${1:-1.1.2}"
 APP_DIR="$ROOT_DIR/KazeMac.app"
 BUILD_TMP="$(mktemp -d /tmp/kazemac-build.XXXXXX)"
 trap 'rm -rf "$BUILD_TMP"' EXIT
