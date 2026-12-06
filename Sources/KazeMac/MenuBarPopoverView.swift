@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 public struct MenuBarPopoverView: View {
-    @ObservedObject var server: KazeServer
+    var server: KazeServer
     @State private var showingPairing = false
     @State private var isDropTargeted = false
 
@@ -13,44 +13,44 @@ public struct MenuBarPopoverView: View {
     }
 
     public var body: some View {
-        ZStack {
-            SuzuriGridBackground()
+        VStack(alignment: .leading, spacing: 12) {
+            headerRow
 
-            VStack(alignment: .leading, spacing: 12) {
-                headerRow
-
-                if let banner = server.statusBanner {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(server.statusIsError ? SuzuriColors.persimmon : SuzuriColors.celadon)
-                            .frame(width: 6, height: 6)
-                        Text(banner)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(SuzuriColors.ivory)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(SuzuriColors.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(server.statusIsError ? SuzuriColors.persimmon.opacity(0.6) : SuzuriColors.hairline, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            if let banner = server.statusBanner {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(server.statusIsError ? SuzuriColors.persimmon : SuzuriColors.celadon)
+                        .frame(width: 6, height: 6)
+                    Text(banner)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.ivory)
+                        .lineLimit(1)
+                    Spacer()
                 }
-
-                if showingPairing {
-                    pairingView
-                } else {
-                    mainControlView
-                }
-
-                footerRow
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(SuzuriColors.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(server.statusIsError ? SuzuriColors.persimmon.opacity(0.6) : SuzuriColors.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
-            .padding(14)
+
+            if showingPairing {
+                pairingView
+            } else {
+                mainControlView
+            }
+
+            footerRow
         }
+        .padding(14)
         .frame(width: 344)
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            SuzuriGridBackground()
+        }
         .preferredColorScheme(.dark)
         .onAppear {
             server.refreshClipboardPreview(force: false)
@@ -134,8 +134,8 @@ public struct MenuBarPopoverView: View {
                 targetPhoneSwitcher
             }
 
-            // Live Clipboard Preview Card (always verify clipboard before pushing)
-            clipboardPreviewCard
+            // Live Clipboard Preview Card (isolated subview so typing only updates this card)
+            PopoverClipboardPreviewCard(server: server, formatBytes: formatBytes)
 
             // Drag & Drop File Zone
             Button(action: pickAndSendFile) {
@@ -332,6 +332,9 @@ public struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(SuzuriColors.mist)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
 
             if let uri = server.activePairingURI, let pin = server.activePairingPin {
@@ -366,7 +369,7 @@ public struct MenuBarPopoverView: View {
                         Text("MAC P-256 FINGERPRINT · \(server.localIPAddress):\(server.listenPort)")
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(SuzuriColors.faint)
-                        Text(server.identity.shortFingerprint)
+                        Text(server.identity?.shortFingerprint ?? "Loading...")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(SuzuriColors.celadon)
                     }
@@ -438,6 +441,8 @@ public struct MenuBarPopoverView: View {
             .buttonStyle(.plain)
             .font(.system(size: 10.5, design: .monospaced))
             .foregroundStyle(SuzuriColors.mist)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
 
             Spacer()
 
@@ -461,114 +466,6 @@ public struct MenuBarPopoverView: View {
         .overlay(alignment: .top) {
             Rectangle().fill(SuzuriColors.hairline).frame(height: 1)
         }
-    }
-
-    // MARK: - Clipboard Preview Card
-
-    private var clipboardPreviewCard: some View {
-        let trimmed = server.clipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isUrl = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
-
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                HStack(spacing: 6) {
-                    Text(server.showJapaneseLabels ? "クリップボード · CLIPBOARD" : "CLIPBOARD PREVIEW")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(SuzuriColors.mist)
-
-                    if !server.clipboardIsConcealed && !trimmed.isEmpty {
-                        Text(isUrl ? "URL" : "\(trimmed.count)c")
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(SuzuriColors.persimmon)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(SuzuriColors.persimmonSoft)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                }
-
-                Spacer()
-
-                if !server.clipboardIsConcealed {
-                    Text("CLICK TO EDIT")
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundStyle(SuzuriColors.faint)
-                }
-
-                Button(action: { server.refreshClipboardPreview(force: true) }) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(SuzuriColors.mist)
-                }
-                .buttonStyle(.plain)
-                .help("Reload from Mac clipboard")
-            }
-
-            if server.clipboardIsConcealed {
-                HStack(spacing: 7) {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(SuzuriColors.persimmon)
-                    Text("Sensitive / password-manager clipboard item — hidden & blocked from push.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(SuzuriColors.mist)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(SuzuriColors.base)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.persimmon.opacity(0.45), lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else {
-                ZStack(alignment: .topLeading) {
-                    if server.clipboardDraft.isEmpty {
-                        Text("Mac clipboard is empty — copy text or click here to type a note...")
-                            .font(.system(size: 11))
-                            .foregroundStyle(SuzuriColors.faint)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 9)
-                            .allowsHitTesting(false)
-                    }
-                    TextEditor(text: $server.clipboardDraft)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(SuzuriColors.ivory)
-                        .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .frame(height: 74)
-                }
-                .background(SuzuriColors.base)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                if !trimmed.isEmpty {
-                    let targetName = server.selectedTargetName
-                    let isTargetLive = server.isSelectedTargetConnected
-                    Button(action: { server.pushTextToAndroid(trimmed) }) {
-                        HStack {
-                            Text(isTargetLive
-                                 ? (server.showJapaneseLabels ? "送る · Push Above to \(targetName)" : "Push Above to \(targetName)")
-                                 : (server.showJapaneseLabels ? "待機 · Queue for \(targetName)" : "Queue for \(targetName)"))
-                                .font(.system(size: 12, weight: .bold))
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: isTargetLive ? "arrow.right" : "tray.and.arrow.down")
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        .foregroundStyle(SuzuriColors.base)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .frame(maxWidth: .infinity)
-                        .background(SuzuriColors.persimmon)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(11)
-        .background(SuzuriColors.surface)
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(SuzuriColors.hairline, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 11))
     }
 
     // MARK: - Target Phone Switcher
@@ -711,8 +608,12 @@ public struct MenuBarPopoverView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            server.sendFileToAndroid(url: url)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                server.sendFileToAndroid(url: url)
+            }
         }
     }
 
@@ -741,5 +642,133 @@ public struct MenuBarPopoverView: View {
 
     private func formatBytes(_ bytes: Int64) -> String {
         Self.byteFormatter.string(fromByteCount: bytes)
+    }
+}
+
+/// Isolated subview so editing `clipboardDraft` only invalidates this card rather than
+/// re-evaluating the entire popover (header, target switcher, file drop zone, history).
+private struct PopoverClipboardPreviewCard: View {
+    @Bindable var server: KazeServer
+    let formatBytes: (Int64) -> String
+
+    var body: some View {
+        let draft = server.clipboardDraft
+        let hasText = !draft.allSatisfy(\.isWhitespace)
+        let isUrl = hasText && {
+            let lead = draft.drop(while: \.isWhitespace)
+            return lead.hasPrefix("http://") || lead.hasPrefix("https://")
+        }()
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                HStack(spacing: 6) {
+                    Text(server.showJapaneseLabels ? "クリップボード · CLIPBOARD" : "CLIPBOARD PREVIEW")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(SuzuriColors.mist)
+
+                    if !server.clipboardIsConcealed && server.clipboardOversizedBytes == nil && hasText {
+                        Text(isUrl ? "URL" : "\(draft.count)c")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(SuzuriColors.persimmon)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(SuzuriColors.persimmonSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+
+                Spacer()
+
+                if !server.clipboardIsConcealed && server.clipboardOversizedBytes == nil {
+                    Text("CLICK TO EDIT")
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(SuzuriColors.faint)
+                }
+
+                Button(action: { server.refreshClipboardPreview(force: true) }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(SuzuriColors.mist)
+                }
+                .buttonStyle(.plain)
+                .help("Reload from Mac clipboard")
+            }
+
+            if server.clipboardIsConcealed {
+                HStack(spacing: 7) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SuzuriColors.persimmon)
+                    Text("Sensitive / password-manager clipboard item — hidden & blocked from push.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SuzuriColors.mist)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(SuzuriColors.base)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.persimmon.opacity(0.45), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else if let oversized = server.clipboardOversizedBytes {
+                HStack(spacing: 7) {
+                    Image(systemName: "doc.badge.ellipsis")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SuzuriColors.persimmon)
+                    Text("Clipboard text is \(formatBytes(Int64(oversized))) (over 512 KB text limit) — drop as a file instead.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SuzuriColors.mist)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(SuzuriColors.base)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.persimmon.opacity(0.45), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                ZStack(alignment: .topLeading) {
+                    if server.clipboardDraft.isEmpty {
+                        Text("Mac clipboard is empty — copy text or click here to type a note...")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SuzuriColors.faint)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .allowsHitTesting(false)
+                    }
+                    PlainTextClipboardEditor(text: $server.clipboardDraft, maxBytes: KazeServer.maxClipboardBytes)
+                        .padding(2)
+                        .frame(height: 74)
+                }
+                .background(SuzuriColors.base)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SuzuriColors.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                if hasText {
+                    let targetName = server.selectedTargetName
+                    let isTargetLive = server.isSelectedTargetConnected
+                    Button(action: { server.pushTextToAndroid(server.clipboardDraft) }) {
+                        HStack {
+                            Text(isTargetLive
+                                 ? (server.showJapaneseLabels ? "送る · Push Above to \(targetName)" : "Push Above to \(targetName)")
+                                 : (server.showJapaneseLabels ? "待機 · Queue for \(targetName)" : "Queue for \(targetName)"))
+                                .font(.system(size: 12, weight: .bold))
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: isTargetLive ? "arrow.right" : "tray.and.arrow.down")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(SuzuriColors.base)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .background(SuzuriColors.persimmon)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(11)
+        .background(SuzuriColors.surface)
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(SuzuriColors.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
     }
 }
