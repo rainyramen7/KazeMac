@@ -4,6 +4,7 @@ import Foundation
 public enum ClipboardReadResult: Sendable {
     case text(String)
     case concealedBlocked
+    case oversized(byteCount: Int)
     case empty
 }
 
@@ -17,7 +18,7 @@ public enum ClipboardGuard {
         NSPasteboard.PasteboardType("com.apple.password-manager")
     ]
 
-    public static func readSafeString() -> ClipboardReadResult {
+    public static func readSafeString(maxBytes: Int = 512 * 1024) -> ClipboardReadResult {
         let pb = NSPasteboard.general
         if let types = pb.types {
             for type in types where concealedTypes.contains(type) {
@@ -31,8 +32,24 @@ public enum ClipboardGuard {
                 }
             }
         }
+        // Check raw UTF-8 byte size before allocating/laying out multi-MB strings in the editor
+        if let rawData = pb.data(forType: .string) {
+            if rawData.isEmpty {
+                return .empty
+            }
+            if rawData.count > maxBytes {
+                return .oversized(byteCount: rawData.count)
+            }
+            if let str = String(data: rawData, encoding: .utf8), !str.isEmpty {
+                return .text(str)
+            }
+        }
         guard let str = pb.string(forType: .string), !str.isEmpty else {
             return .empty
+        }
+        let byteCount = str.utf8.count
+        if byteCount > maxBytes {
+            return .oversized(byteCount: byteCount)
         }
         return .text(str)
     }
