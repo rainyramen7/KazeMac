@@ -59,6 +59,7 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH="/tmp/kaze-clang-cache" swiftc \
   -framework AppKit \
   -framework CoreImage \
   -framework SwiftUI \
+  -framework SystemConfiguration \
   -o "$BUILD_TMP/KazeMac"
 
 strip -x "$BUILD_TMP/KazeMac" || true

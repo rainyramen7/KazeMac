@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct KazeMacApp: App {
-    @StateObject private var server = KazeServer()
+    @State private var server = KazeServer()
 
     var body: some Scene {
         MenuBarExtra {
