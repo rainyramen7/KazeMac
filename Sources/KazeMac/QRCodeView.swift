@@ -4,8 +4,6 @@ import SwiftUI
 
 public struct QRCodeView: View {
     public let content: String
-    /// Shared software-rendered CIContext avoids Metal shader cache spin-up & repeated allocations.
-    private static let context = CIContext(options: [.useSoftwareRenderer: true])
 
     @State private var cachedImage: NSImage?
 
@@ -50,6 +48,8 @@ public struct QRCodeView: View {
 
         let finalImage = colorFilter.outputImage ?? output
         let scaled = finalImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        // Ephemeral software CIContext with caching disabled releases buffers immediately after render.
+        let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
